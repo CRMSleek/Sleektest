@@ -308,11 +308,8 @@ export default function HomePage() {
             <span>SleekCRM</span>
           </div>
           <div className="flex gap-4">
-            <Link href="#features" className="hover:text-white/70">
-              Features
-            </Link>
-            <Link href="#contact" className="hover:text-white/70">
-              Contact
+            <Link href="/privacy-policy" className="hover:text-white/70">
+              Privacy Policy
             </Link>
             <Link href="/login" className="hover:text-white/70">
               Login

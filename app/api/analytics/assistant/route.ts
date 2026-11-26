@@ -24,7 +24,7 @@ const client = new OpenAI({
   baseURL: "https://openrouter.ai/api/v1",
 })
 
-const MODEL = process.env.OPENROUTER_MODEL || "google/gemma-4-31b-it:free"
+const MODEL = process.env.OPENROUTER_MODEL || "z-ai/glm-5.3-flash"
 const MAX_STORED_MESSAGES = 44
 const MAX_CONTEXT_CHARS = 12000
 const COMPRESS_BATCH = 12

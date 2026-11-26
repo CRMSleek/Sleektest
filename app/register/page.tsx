@@ -269,21 +269,6 @@ export default function RegisterPage() {
                   transition={{ delay: 0.85, duration: 0.5 }}
                   className="space-y-3 rounded-lg border border-gray-700 bg-gray-900/50 p-4"
                 >
-                  <label className="flex items-center gap-3 text-sm font-medium text-gray-200">
-                    <input
-                      type="checkbox"
-                      checked={regulatedData}
-                      onChange={(e) => {
-                        setRegulatedData(e.target.checked)
-                        setFormData({
-                          ...formData,
-                          complianceMode: e.target.checked ? "hipaa" : "standard",
-                        })
-                      }}
-                      className="h-4 w-4 rounded border-gray-600 bg-gray-700"
-                    />
-                    Store HIPAA or FERPA regulated data
-                  </label>
                   {regulatedData && (
                     <select
                       value={formData.complianceMode}

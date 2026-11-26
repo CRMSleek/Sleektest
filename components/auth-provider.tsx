@@ -35,7 +35,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (!loading && !isLoggingOut) {
-      const publicRoutes = ["/", "/login", "/register", "/features", "/pricing", "/about"]
+      const publicRoutes = ["/", "/login", "/register", "/features", "/pricing", "/about", "/privacy-policy"]
       const isPublicRoute = publicRoutes.includes(pathname) || pathname.startsWith("/survey/")
 
       if (!user && !isPublicRoute) {
