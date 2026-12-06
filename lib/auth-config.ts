@@ -1,5 +1,6 @@
 import GoogleProvider from "next-auth/providers/google"
 import { supabaseAdmin as supabase } from "./supabase/server"
+import { findUserByEmail } from "./supabase/auth"
 import { getAuthSecret, getGoogleOAuthConfig } from "@/lib/env/server"
 
 const googleOAuth = getGoogleOAuthConfig()
@@ -68,16 +69,12 @@ export const authOptions = {
       }
 
       // Add custom Supabase user info
-      if (user) {
-        const { data: dbUser } = await supabase
-          .from('users')
-          .select(`*, businesses (*)`)
-          .eq('email', user.email)
-          .single()
+      if (user?.email) {
+        const dbUser = await findUserByEmail(user.email)
 
         if (dbUser) {
           token.userId = dbUser.id
-          token.business = dbUser.businesses?.[0] || null
+          token.business = dbUser.business
         }
       }
 

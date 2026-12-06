@@ -5,6 +5,9 @@ import { verifyToken } from "@/lib/auth-token"
 
 export { authCookieOptions, generateToken, verifyToken } from "@/lib/auth-token"
 
+// Select businesses owned by the user. Follow-up resolutions also link users and businesses.
+const userWithOwnedBusinesses = "*, businesses!user_id(*)"
+
 export async function hashPassword(password: string): Promise<string> {
   return bcrypt.hash(password, 12)
 }
@@ -23,10 +26,7 @@ export async function getCurrentUser(request: NextRequest) {
 
     const { data: user, error } = await supabase
       .from('users')
-      .select(`
-        *,
-        businesses (*)
-      `)
+      .select(userWithOwnedBusinesses)
       .eq('id', payload.userId)
       .single()
 
@@ -65,10 +65,7 @@ export async function createUser(userData: {
 export async function findUserByEmail(email: string) {
   const { data: user, error } = await supabase
     .from('users')
-    .select(`
-      *,
-      businesses (*)
-    `)
+    .select(userWithOwnedBusinesses)
     .eq('email', email.toLowerCase())
     .single()
 
