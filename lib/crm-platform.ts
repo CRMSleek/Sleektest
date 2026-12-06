@@ -288,17 +288,7 @@ function duplicateKeyFromValues(values: Record<string, any>) {
   return normalizeDuplicateKey(values)
 }
 
-export async function ensurePlatformDefaults(user: CRMUserContext) {
-  const businessId = requireBusiness(user)
-  const { error } = await supabase.rpc("ensure_default_crm_platform", {
-    seed_business_id: businessId,
-    seed_user_id: user.id,
-  })
-  if (error) throw error
-}
-
 export async function listObjectTypes(user: CRMUserContext) {
-  await ensurePlatformDefaults(user)
   const businessId = requireBusiness(user)
   const { data, error } = await supabase
     .from("crm_object_types")
@@ -433,7 +423,6 @@ async function validateRecordValues(user: CRMUserContext, objectTypeId: string, 
 }
 
 export async function listRecords(user: CRMUserContext, params: URLSearchParams) {
-  await ensurePlatformDefaults(user)
   const businessId = requireBusiness(user)
   const objectTypeId = params.get("objectTypeId")
   const search = params.get("search")?.trim()
@@ -714,7 +703,6 @@ export async function createTagForRelationship(user: CRMUserContext, recordId: s
 }
 
 async function getPeopleObjectTypeId(user: CRMUserContext) {
-  await ensurePlatformDefaults(user)
   const businessId = requireBusiness(user)
   const { data, error } = await supabase
     .from("crm_object_types")
@@ -935,6 +923,14 @@ function relationshipLinkerStore(user: CRMUserContext): RelationshipLinkerStore 
       return data
     },
     async createActivity(input) {
+      if (input.sourceType === "selected_email" && input.explicitRecordId) {
+        const { data, error } = await supabase.rpc("confirm_follow_up_relationship", {
+          p_business: input.businessId, p_actor: input.userId || user.id, p_source: input.sourceId, p_record: input.recordId,
+        })
+        if (error) throw error
+        if (!data) throw new Error("Selected message or person is unavailable")
+        return { id: data }
+      }
       const { data, error } = await supabase
         .from("activities")
         .insert({
@@ -1087,7 +1083,6 @@ export async function upsertIntegrationConfig(user: CRMUserContext, input: unkno
 }
 
 export async function buildPlatformSummary(user: CRMUserContext) {
-  await ensurePlatformDefaults(user)
   const businessId = requireBusiness(user)
   const [
     objectTypes,

@@ -33,7 +33,7 @@ export default function PrivacyPolicyPage() {
           </h1>
 
           <p className="mb-4 text-gray-700 dark:text-gray-300">
-            SleekCRM ("we", "our", or "us") values your privacy. This Privacy Policy explains how
+            SleekCRM (&quot;we&quot;, &quot;our&quot;, or &quot;us&quot;) values your privacy. This Privacy Policy explains how
             we collect, access, use, store, share, retain, and delete your information, including
             Google user data obtained through the Gmail API.
           </p>
@@ -52,8 +52,7 @@ export default function PrivacyPolicyPage() {
           </ul>
 
           <p className="mb-4 text-gray-700 dark:text-gray-300">
-            We only access Gmail messages that you explicitly select. SleekCRM never reads or
-            accesses any other emails in your account.
+            SleekCRM lists inbox headers so you can choose messages. It retrieves a message body when you open the message or select it for CRM analysis.
           </p>
 
           <h2 className="text-2xl font-semibold mt-6 mb-4">Information We Collect</h2>
@@ -61,8 +60,7 @@ export default function PrivacyPolicyPage() {
             <li>Name</li>
             <li>Email addresses you select for analysis</li>
             <li>
-              Gmail message bodies, subject lines, metadata, message IDs, dates, and (when enabled)
-              attachments — only for messages you explicitly choose
+              Inbox headers used to show the message list, and the contents of messages you explicitly open or save
             </li>
             <li>Business profile information (name, website, phone, description, address)</li>
             <li>Password</li>

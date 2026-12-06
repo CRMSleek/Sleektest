@@ -3,6 +3,7 @@ export type CRMActionKindForRisk =
   | "send_email"
   | "create_task"
   | "update_customer"
+  | "update_relationship"
   | "create_report"
   | "create_survey"
   | "prepare_donor_research"
@@ -22,7 +23,7 @@ export type CRMActionProposalForRisk = {
 }
 
 const LOW_RISK = new Set<CRMActionKindForRisk>(["create_report"])
-const MEDIUM_RISK = new Set<CRMActionKindForRisk>(["create_task", "update_customer", "create_survey"])
+const MEDIUM_RISK = new Set<CRMActionKindForRisk>(["create_task", "update_customer", "update_relationship", "create_survey"])
 const HIGH_RISK = new Set<CRMActionKindForRisk>(["send_email", "prepare_donor_research"])
 
 export function riskTierForAction(kind: CRMActionKindForRisk): AgentRiskTier {

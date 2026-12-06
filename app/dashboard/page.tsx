@@ -5,6 +5,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Button } from "@/components/ui/button"
 import { Plus, Users, FileText, BarChart3 } from "lucide-react"
 import Link from "next/link"
+import { FollowUpQueue } from "@/components/dashboard/follow-up-queue"
 import { motion } from "framer-motion"
 
 interface DashboardStats {
@@ -21,6 +22,10 @@ interface DashboardStats {
 }
 
 export default function DashboardPage() {
+  return <FollowUpQueue fallback={<DashboardOverview />} />
+}
+
+function DashboardOverview() {
   const [stats, setStats] = useState<DashboardStats>({
     totalSurveys: 0,
     totalResponses: 0,

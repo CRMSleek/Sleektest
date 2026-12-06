@@ -2,6 +2,9 @@
 
 import { useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link"
+import { CRMImportReview } from "@/components/dashboard/crm-import-review"
+import { CRMReviewList } from "@/components/dashboard/crm-review-list"
+import type { CRMActionProposal as AgentProposal } from "@/lib/crm-agent-tools"
 import ReactMarkdown from "react-markdown"
 import remarkGfm from "remark-gfm"
 import {
@@ -67,25 +70,6 @@ type ChatItem = {
   updated_at: string
 }
 
-type EvidenceItem = {
-  label: string
-  detail: string
-  recordType?: string
-  recordId?: string
-}
-
-type AgentProposal = {
-  id: string
-  kind: "send_email" | "create_task" | "update_customer" | "create_report" | "create_survey" | "prepare_donor_research"
-  title: string
-  status: "proposed" | "approved" | "rejected" | "completed"
-  reasoning: string
-  evidence: EvidenceItem[]
-  payload: Record<string, any>
-  draft?: string
-  createdAt: string
-}
-
 type AgentSkill = {
   id: string
   name: string
@@ -94,12 +78,14 @@ type AgentSkill = {
 }
 
 type AgentContext = {
+  reviewedWritesEnabled?: boolean
+  statuses?: Array<{ id: string; status: string; detail: string; label: string }>
   snapshot?: {
-    customerCount: number
-    surveyCount: number
-    activeSurveyCount: number
-    responseCount: number
-    emailCount: number
+    customerCount: number | null
+    surveyCount: number | null
+    activeSurveyCount: number | null
+    responseCount: number | null
+    emailCount: number | null
     latestActivityAt: string | null
   }
   proposals?: AgentProposal[]
@@ -136,137 +122,15 @@ function formatTime(value?: string | null) {
   }).format(date)
 }
 
-function proposalIcon(kind: AgentProposal["kind"]) {
-  if (kind === "send_email") return Mail
-  if (kind === "create_report" || kind === "create_survey") return FileText
-  return CheckCircle2
-}
-
-function safeJson(value: unknown) {
-  try {
-    return JSON.stringify(value ?? {}, null, 2)
-  } catch {
-    return "{}"
-  }
-}
-
-function parseJsonOrNull(value: string) {
-  try {
-    return JSON.parse(value)
-  } catch {
-    return null
-  }
-}
-
-type StoredProposalState = {
-  proposals: AgentProposal[]
-  resolvedIds: string[]
-}
-
-const PROPOSAL_STORE_KEY = "sleekcrm-chat-proposals-v1"
-const LEGACY_RESOLVED_PROPOSALS_KEY = "sleekcrm-resolved-proposals"
-const NO_CHAT_PROPOSAL_KEY = "__no_chat__"
-
-function proposalChatKey(chatId?: string | null) {
-  return chatId || NO_CHAT_PROPOSAL_KEY
-}
-
-function encodeMessageWithAttachments(content: string, attachments: UploadedAttachment[]) {
-  if (attachments.length === 0) return content
-  return [
-    `<!--sleekcrm-attachments:${JSON.stringify(attachments)}-->`,
-    content,
-    "",
-    "Uploaded CRM data is already imported. Use CRM tools to check the new records before answering.",
-  ].join("\n")
-}
-
 function parseMessageAttachments(content: string): { text: string; attachments: UploadedAttachment[] } {
   const match = content.match(/^<!--sleekcrm-attachments:([\s\S]*?)-->\n?/)
   if (!match) return { text: content, attachments: [] }
-  const parsed = parseJsonOrNull(match[1])
+  let parsed: unknown
+  try { parsed = JSON.parse(match[1]) } catch { parsed = null }
   return {
     text: content.replace(match[0], "").trim(),
     attachments: Array.isArray(parsed) ? parsed : [],
   }
-}
-
-function readResolvedProposalIds() {
-  if (typeof window === "undefined") return new Set<string>()
-  try {
-    const parsed = JSON.parse(window.localStorage.getItem(LEGACY_RESOLVED_PROPOSALS_KEY) || "[]")
-    return new Set<string>(Array.isArray(parsed) ? parsed : [])
-  } catch {
-    return new Set<string>()
-  }
-}
-
-function readProposalStore(): Record<string, StoredProposalState> {
-  if (typeof window === "undefined") return {}
-  try {
-    const parsed = JSON.parse(window.localStorage.getItem(PROPOSAL_STORE_KEY) || "{}")
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}
-  } catch {
-    return {}
-  }
-}
-
-function writeProposalStore(store: Record<string, StoredProposalState>) {
-  if (typeof window === "undefined") return
-  window.localStorage.setItem(PROPOSAL_STORE_KEY, JSON.stringify(store))
-}
-
-function normalizeProposal(proposal: AgentProposal): AgentProposal {
-  return { ...proposal, status: proposal.status || "proposed" }
-}
-
-function visibleProposals(proposals: AgentProposal[], resolvedIds: Set<string>) {
-  return proposals
-    .map(normalizeProposal)
-    .filter((proposal) => !resolvedIds.has(proposal.id) && proposal.status !== "completed" && proposal.status !== "rejected")
-}
-
-function readStoredProposalState(chatId?: string | null): { proposals: AgentProposal[]; resolvedIds: Set<string> } {
-  const store = readProposalStore()
-  const key = proposalChatKey(chatId)
-  const stored = store[key]
-  const resolvedIds = new Set<string>(Array.isArray(stored?.resolvedIds) ? stored.resolvedIds : [])
-
-  if (!stored) {
-    readResolvedProposalIds().forEach((id) => resolvedIds.add(id))
-  }
-
-  return {
-    proposals: visibleProposals(Array.isArray(stored?.proposals) ? stored.proposals : [], resolvedIds),
-    resolvedIds,
-  }
-}
-
-function writeStoredProposalState(
-  chatId: string | null | undefined,
-  state: { proposals: AgentProposal[]; resolvedIds: Set<string> },
-) {
-  const store = readProposalStore()
-  const key = proposalChatKey(chatId)
-  store[key] = {
-    proposals: visibleProposals(state.proposals, state.resolvedIds),
-    resolvedIds: Array.from(state.resolvedIds).slice(-300),
-  }
-  writeProposalStore(store)
-}
-
-function mergeProposalLists(existing: AgentProposal[], incoming: AgentProposal[], resolvedIds: Set<string>) {
-  const byId = new Map<string, AgentProposal>()
-
-  for (const proposal of visibleProposals(existing, resolvedIds)) {
-    byId.set(proposal.id, proposal)
-  }
-
-  for (const proposal of visibleProposals(incoming, resolvedIds)) {
-    if (!byId.has(proposal.id)) byId.set(proposal.id, proposal)
-  }
-
-  return Array.from(byId.values())
 }
 
 function parseAssistantMessage(content: string) {
@@ -291,7 +155,7 @@ function parseStreamBlock(block: string) {
 
   if (!event || !data) return null
   try {
-    return { event, payload: JSON.parse(data) as AssistantResponse & { delta?: string } }
+    return { event, payload: JSON.parse(data) as AssistantResponse & { delta?: string; message?: string } }
   } catch {
     return null
   }
@@ -318,98 +182,6 @@ function useEnabledSkills(skills: AgentSkill[]) {
   }
 
   return { enabled, toggle }
-}
-
-function ProposalEditor({
-  proposal,
-  open,
-  onOpenChange,
-  onSave,
-}: {
-  proposal: AgentProposal | null
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  onSave: (proposal: AgentProposal) => void
-}) {
-  const [title, setTitle] = useState("")
-  const [draft, setDraft] = useState("")
-  const [payload, setPayload] = useState("{}")
-  const [error, setError] = useState("")
-
-  useEffect(() => {
-    if (!proposal) return
-    setTitle(proposal.title)
-    setDraft(proposal.draft || proposal.payload?.text || proposal.payload?.description || "")
-    setPayload(safeJson(proposal.payload))
-    setError("")
-  }, [proposal])
-
-  if (!proposal) return null
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-2xl">
-        <DialogHeader>
-          <DialogTitle>Review action</DialogTitle>
-          <DialogDescription>Edit the action before approving it.</DialogDescription>
-        </DialogHeader>
-        <div className="space-y-4">
-          <label className="block text-sm font-medium">
-            Title
-            <input
-              value={title}
-              onChange={(event) => setTitle(event.target.value)}
-              className="mt-2 h-10 w-full rounded-md border bg-background px-3 text-sm outline-none focus:ring-2 focus:ring-ring"
-            />
-          </label>
-          <label className="block text-sm font-medium">
-            Draft or description
-            <Textarea
-              value={draft}
-              onChange={(event) => setDraft(event.target.value)}
-              className="mt-2 min-h-32 resize-none"
-            />
-          </label>
-          <label className="block text-sm font-medium">
-            Action details
-            <Textarea
-              value={payload}
-              onChange={(event) => setPayload(event.target.value)}
-              className="mt-2 min-h-36 resize-none text-xs"
-            />
-          </label>
-          {error ? <p className="text-sm text-destructive">{error}</p> : null}
-        </div>
-        <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
-            Cancel
-          </Button>
-          <Button
-            onClick={() => {
-              const parsed = parseJsonOrNull(payload)
-              if (!parsed) {
-                setError("Action details must be valid JSON.")
-                return
-              }
-              onSave({
-                ...proposal,
-                title,
-                draft,
-                payload: {
-                  ...parsed,
-                  ...(proposal.kind === "send_email" ? { text: draft } : { description: draft || parsed.description }),
-                },
-              })
-              onOpenChange(false)
-            }}
-          >
-            <Check className="mr-2 h-4 w-4" />
-            Save edits
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  )
 }
 
 function SkillsDialog({
@@ -536,82 +308,6 @@ function HistoryPanel({
   )
 }
 
-function InlineProposals({
-  proposals,
-  sending,
-  onEdit,
-  onReject,
-  onApprove,
-}: {
-  proposals: AgentProposal[]
-  sending: boolean
-  onEdit: (proposal: AgentProposal) => void
-  onReject: (proposalId: string) => void
-  onApprove: (proposal: AgentProposal) => void
-}) {
-  if (proposals.length === 0) return null
-
-  return (
-    <div className="space-y-3 rounded-lg border bg-card p-3">
-      <div className="flex items-center justify-between border-b pb-3">
-        <div>
-          <p className="text-sm font-semibold">Actions waiting for approval</p>
-          <p className="mt-1 text-xs text-muted-foreground">Review proposed CRM changes before they run.</p>
-        </div>
-        <Badge variant="secondary" className="agent-number">{proposals.length}</Badge>
-      </div>
-      {proposals.map((proposal) => {
-        const Icon = proposalIcon(proposal.kind)
-        return (
-          <div key={proposal.id} className="overflow-hidden rounded-lg border bg-background p-4 text-sm shadow-sm shadow-primary/5">
-            <div className="flex min-w-0 gap-3">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border bg-primary text-primary-foreground">
-                <Icon className="h-4 w-4" />
-              </div>
-              <div className="min-w-0 flex-1">
-                <div className="flex min-w-0 items-start justify-between gap-3">
-                  <p className="min-w-0 break-words font-semibold">{proposal.title}</p>
-                  <Badge variant={proposal.status === "rejected" ? "destructive" : "outline"} className="shrink-0">
-                    {proposal.status}
-                  </Badge>
-                </div>
-                <p className="mt-2 break-words text-muted-foreground">{proposal.reasoning}</p>
-                {proposal.draft ? (
-                  <div className="mt-3 max-h-36 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted p-3 text-xs text-muted-foreground">
-                    {proposal.draft}
-                  </div>
-                ) : null}
-                {proposal.evidence?.length ? (
-                  <div className="mt-3 space-y-1">
-                    {proposal.evidence.slice(0, 2).map((item, index) => (
-                      <p key={`${proposal.id}-inline-e-${index}`} className="break-words border-l pl-2 text-xs text-muted-foreground">
-                        {item.label}: {item.detail}
-                      </p>
-                    ))}
-                  </div>
-                ) : null}
-                <div className="mt-4 flex flex-wrap gap-2">
-                  <Button size="sm" variant="outline" onClick={() => onEdit(proposal)}>
-                    <Pencil className="mr-2 h-4 w-4" />
-                    Edit
-                  </Button>
-                  <Button size="sm" variant="outline" onClick={() => onReject(proposal.id)}>
-                    <XCircle className="mr-2 h-4 w-4 text-destructive" />
-                    Reject
-                  </Button>
-                  <Button size="sm" disabled={sending || proposal.status === "completed" || proposal.status === "rejected"} onClick={() => onApprove(proposal)}>
-                    Approve
-                  </Button>
-                </div>
-              </div>
-            </div>
-          </div>
-        )
-      })}
-    </div>
-  )
-}
-
 function AgentContextRail({
   snapshot,
   proposals,
@@ -635,12 +331,12 @@ function AgentContextRail({
   ]
 
   return (
-    <aside className="border-b bg-card/90 xl:w-[280px] xl:shrink-0 xl:border-b-0 xl:border-r">
+    <aside className="hidden overflow-y-auto border-r bg-card/90 xl:block xl:w-[280px] xl:shrink-0">
       <div className=" border-b px-4 py-5">
         <div className="flex items-center gap-3">
           <div className="min-w-0">
             <p className="truncate text-sm font-semibold">Agent workspace</p>
-            <p className="mt-1 text-xs text-muted-foreground">{snapshot?.latestActivityAt ? `Updated ${formatTime(snapshot.latestActivityAt)}` : "CRM context loading"}</p>
+            <p className="mt-1 text-xs text-muted-foreground">{snapshot ? "Workspace totals" : "CRM context loading"}</p>
           </div>
         </div>
       </div>
@@ -657,7 +353,7 @@ function AgentContextRail({
       <div className="grid gap-3 p-4 md:grid-cols-2 xl:grid-cols-1">
         <div className="rounded-lg border bg-background p-3">
           <p className="text-xs font-medium text-muted-foreground">Pending approvals</p>
-          <p className="agent-number mt-2 text-2xl font-semibold">{proposals.length}</p>
+          <p className="agent-number mt-2 text-2xl font-semibold">{proposals.filter((proposal) => proposal.status === "proposed").length}</p>
         </div>
         <div className="rounded-lg border bg-background p-3">
           <p className="text-xs font-medium text-muted-foreground">Enabled skills</p>
@@ -697,35 +393,16 @@ export function CRMAgentConsole({ closeHref = "/dashboard" }: { closeHref?: stri
   const [loading, setLoading] = useState(true)
   const [sending, setSending] = useState(false)
   const [status, setStatus] = useState("Loading CRM agent")
-  const [importing, setImporting] = useState(false)
-  const [editing, setEditing] = useState<AgentProposal | null>(null)
-  const [editorOpen, setEditorOpen] = useState(false)
   const [skillsOpen, setSkillsOpen] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(true)
   const [composerFocused, setComposerFocused] = useState(false)
   const [commandOpen, setCommandOpen] = useState(false)
-  const [importFileName, setImportFileName] = useState("")
-  const [pendingAttachments, setPendingAttachments] = useState<UploadedAttachment[]>([])
   const [answeredInteractions, setAnsweredInteractions] = useState<Record<string, string>>({})
   const messagesEndRef = useRef<HTMLDivElement>(null)
-  const importInputRef = useRef<HTMLInputElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const { enabled, toggle } = useEnabledSkills(skills)
 
   const snapshot = context?.snapshot
-
-  const updateCurrentChatProposals = (updater: (current: AgentProposal[]) => AgentProposal[]) => {
-    setProposals((current) => updater(current))
-  }
-
-  const rememberResolvedProposal = (proposalId: string) => {
-    setProposals((current) => {
-      const state = readStoredProposalState(activeChatId)
-      state.resolvedIds.add(proposalId)
-      const next = current.filter((proposal) => proposal.id !== proposalId)
-      return next
-    })
-  }
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" })
@@ -748,9 +425,9 @@ export function CRMAgentConsole({ closeHref = "/dashboard" }: { closeHref?: stri
     const responseChatId = json.activeChatId !== undefined ? json.activeChatId : activeChatId
     if (nextContext) setContext(nextContext)
     if (proposalMode === "merge" && nextProposals) {
-      setProposals(visibleProposals(nextProposals, new Set()))
+      setProposals(nextProposals)
     } else if (proposalMode === "load" && responseChatId !== undefined) {
-      setProposals(visibleProposals(nextProposals || [], new Set()))
+      setProposals(nextProposals || [])
     }
     if (json.chats) setChats(json.chats)
     if (json.activeChatId !== undefined) setActiveChatId(json.activeChatId || null)
@@ -804,10 +481,9 @@ export function CRMAgentConsole({ closeHref = "/dashboard" }: { closeHref?: stri
 
   const sendChat = async (content: string) => {
     const trimmed = content.trim()
-    if ((!trimmed && pendingAttachments.length === 0) || sending || importing) return
+    if (!trimmed || sending) return
 
-    const attachments = pendingAttachments
-    const messageContent = encodeMessageWithAttachments(trimmed || "I uploaded CRM data. Analyze it and update the CRM as needed.", attachments)
+    const messageContent = trimmed
     const optimistic: AgentMessage = { id: crypto.randomUUID(), role: "user", content: messageContent, created_at: new Date().toISOString() }
     const streamingId = crypto.randomUUID()
     setMessages((current) => [
@@ -816,7 +492,6 @@ export function CRMAgentConsole({ closeHref = "/dashboard" }: { closeHref?: stri
       { id: streamingId, role: "assistant", content: "", created_at: new Date().toISOString() },
     ])
     setInput("")
-    setPendingAttachments([])
     setCommandOpen(false)
     setSending(true)
     setStatus("Working")
@@ -855,6 +530,8 @@ export function CRMAgentConsole({ closeHref = "/dashboard" }: { closeHref?: stri
           const parsed = parseStreamBlock(block)
           if (!parsed) continue
 
+          if (parsed.event === "progress" && typeof parsed.payload.message === "string") setStatus(parsed.payload.message)
+
           if (parsed.event === "context") {
             applyResponse(parsed.payload, "merge")
           }
@@ -877,7 +554,6 @@ export function CRMAgentConsole({ closeHref = "/dashboard" }: { closeHref?: stri
     } catch (error) {
       console.error("CRM agent send failed:", error)
       const message = error instanceof Error ? error.message : "Agent failed"
-      setPendingAttachments((current) => (current.length ? current : attachments))
       setMessages((current) => [
         ...current.filter((message) => message.id !== streamingId),
         { id: crypto.randomUUID(), role: "assistant", content: `Agent error: ${message}`, created_at: new Date().toISOString() },
@@ -885,67 +561,6 @@ export function CRMAgentConsole({ closeHref = "/dashboard" }: { closeHref?: stri
       setStatus("Agent response failed")
     } finally {
       setSending(false)
-    }
-  }
-
-  const executeProposal = async (proposal: AgentProposal) => {
-    setSending(true)
-    setStatus(`Executing: ${proposal.title}`)
-    updateCurrentChatProposals((current) => current.map((item) => (item.id === proposal.id ? { ...proposal, status: "approved" } : item)))
-    try {
-      const response = await fetch("/api/analytics/assistant", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode: "execute_action", chatId: activeChatId, action: { ...proposal, status: "approved" } }),
-      })
-      const json = (await response.json()) as AssistantResponse
-      if (!response.ok) throw new Error(json.error || "Action failed")
-      rememberResolvedProposal(proposal.id)
-      applyResponse(json, "load")
-      setStatus("")
-    } catch (error) {
-      console.error("Action execution failed:", error)
-      const message = error instanceof Error ? error.message : "Action failed"
-      updateCurrentChatProposals((current) => current.map((item) => (item.id === proposal.id ? { ...item, status: "proposed" } : item)))
-      setMessages((current) => [
-        ...current.filter((message) => message.id !== "welcome"),
-        { id: crypto.randomUUID(), role: "assistant", content: `Action error: ${proposal.title}. ${message}`, created_at: new Date().toISOString() },
-      ])
-      setStatus("Approved action failed")
-    } finally {
-      setSending(false)
-    }
-  }
-
-  const rejectProposal = async (proposalId: string) => {
-    const proposal = proposals.find((item) => item.id === proposalId)
-    if (!proposal) return
-    rememberResolvedProposal(proposalId)
-    try {
-      const response = await fetch("/api/analytics/assistant", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode: "reject_action", chatId: activeChatId, action: proposal }),
-      })
-      const json = (await response.json()) as AssistantResponse
-      if (response.ok) applyResponse(json, "load")
-    } catch (error) {
-      console.error("Reject action failed:", error)
-    }
-  }
-
-  const saveEditedProposal = async (proposal: AgentProposal) => {
-    updateCurrentChatProposals((current) => current.map((item) => (item.id === proposal.id ? proposal : item)))
-    try {
-      const response = await fetch("/api/analytics/assistant", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode: "save_action", chatId: activeChatId, action: proposal }),
-      })
-      const json = (await response.json()) as AssistantResponse
-      if (response.ok) applyResponse(json, "load")
-    } catch (error) {
-      console.error("Save action failed:", error)
     }
   }
 
@@ -957,49 +572,6 @@ export function CRMAgentConsole({ closeHref = "/dashboard" }: { closeHref?: stri
       setProposals([])
     }
     await fetch(`/api/analytics/assistant?chatId=${encodeURIComponent(chatId)}`, { method: "DELETE" }).catch(() => null)
-  }
-
-  const uploadImportFile = async (file: File) => {
-    setImporting(true)
-    setImportFileName(file.name)
-    setStatus("Importing CRM data")
-    try {
-      const formData = new FormData()
-      formData.append("file", file)
-      const response = await fetch("/api/crm/import", { method: "POST", body: formData })
-      const data = await response.json()
-      if (!response.ok) throw new Error(data.error || "Import failed")
-
-      const attachment: UploadedAttachment = {
-        id: crypto.randomUUID(),
-        name: file.name,
-        rows: data.rows || 0,
-        customerCreated: data.customers?.created || 0,
-        customerUpdated: data.customers?.updated || 0,
-        emailsSaved: data.emails?.saved?.length || 0,
-        emailsSkipped: data.emails?.skipped || 0,
-        errors: [...(data.customers?.errors || []), ...(data.emails?.errors || [])].slice(0, 5),
-      }
-
-      setPendingAttachments((current) => [...current, attachment])
-      await loadAgent(activeChatId || undefined)
-      setStatus("")
-    } catch (error: any) {
-      setMessages((current) => [
-        ...current.filter((message) => message.id !== "welcome"),
-        {
-          id: crypto.randomUUID(),
-          role: "assistant",
-          content: error?.message || "CRM import failed.",
-          created_at: new Date().toISOString(),
-        },
-      ])
-      setStatus("CRM import failed")
-    } finally {
-      setImporting(false)
-      setImportFileName("")
-      if (importInputRef.current) importInputRef.current.value = ""
-    }
   }
 
   const suggestedPrompts = useMemo(
@@ -1051,19 +623,7 @@ export function CRMAgentConsole({ closeHref = "/dashboard" }: { closeHref?: stri
 
   return (
     <div className="agent-command-surface flex h-[100dvh] min-h-0 overflow-hidden bg-background text-foreground">
-      <ProposalEditor proposal={editing} open={editorOpen} onOpenChange={setEditorOpen} onSave={(proposal) => void saveEditedProposal(proposal)} />
       <SkillsDialog open={skillsOpen} onOpenChange={setSkillsOpen} skills={skills} enabled={enabled} toggle={toggle} />
-      <input
-        ref={importInputRef}
-        type="file"
-        className="hidden"
-        accept=".csv,.json,.xlsx,.xls,text/csv,application/json,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
-        onChange={(event) => {
-          const file = event.target.files?.[0]
-          if (file) void uploadImportFile(file)
-        }}
-      />
-
       <main className="flex min-w-0 flex-1 flex-col bg-background/76 backdrop-blur-sm">
         <header className=" flex min-h-16 shrink-0 items-center justify-between gap-4 border-b bg-card/95 px-4 py-3">
           <div className="flex min-w-0 items-center gap-4">
@@ -1082,8 +642,8 @@ export function CRMAgentConsole({ closeHref = "/dashboard" }: { closeHref?: stri
 
           <div className="flex shrink-0 items-center gap-2">
             {status ? (
-              <span className="hidden items-center gap-2 rounded-full border bg-background px-3 py-1.5 text-xs text-muted-foreground md:inline-flex">
-                <span className={`h-1.5 w-1.5 rounded-full bg-primary ${sending || loading || importing ? "animate-pulse" : ""}`} />
+              <span role="status" className="hidden items-center gap-2 rounded-full border bg-background px-3 py-1.5 text-xs text-muted-foreground md:inline-flex">
+                <span className={`h-1.5 w-1.5 rounded-full bg-primary ${sending || loading ? "animate-pulse" : ""}`} />
                 {status}
               </span>
             ) : null}
@@ -1106,11 +666,12 @@ export function CRMAgentConsole({ closeHref = "/dashboard" }: { closeHref?: stri
             proposals={proposals}
             enabledSkillCount={enabled.length}
             suggestedPrompts={suggestedPrompts}
-            sending={sending || importing}
+            sending={sending}
             onPrompt={(prompt) => void sendChat(prompt)}
           />
 
           <div className="flex min-h-0 flex-1 flex-col">
+            {status && <p role="status" className="px-4 pt-2 text-sm text-muted-foreground md:hidden">{status}</p>}
             <ScrollArea className="min-h-0 flex-1">
               <div className="mx-auto w-full max-w-5xl space-y-5 px-4 py-6 sm:px-6">
                 {messages.map((message) => {
@@ -1191,16 +752,16 @@ export function CRMAgentConsole({ closeHref = "/dashboard" }: { closeHref?: stri
                   )
                 })}
 
-                <InlineProposals
-                  proposals={proposals}
-                  sending={sending}
-                  onEdit={(proposal) => {
-                    setEditing(proposal)
-                    setEditorOpen(true)
-                  }}
-                  onReject={(proposalId) => void rejectProposal(proposalId)}
-                  onApprove={(proposal) => void executeProposal(proposal)}
-                />
+                {context?.statuses?.filter((item) => item.status === "error").map((item) => (
+                  <p key={item.id} role="status" className="text-sm text-muted-foreground">{item.label} · {item.detail}</p>
+                ))}
+                {proposals.length > 0 && (
+                  <section aria-label="Action history" className="space-y-3">
+                    <h2 className="font-semibold">Action history</h2>
+                    <CRMReviewList proposals={proposals} disabled={sending} canExecute={context?.reviewedWritesEnabled === true}
+                      onChange={(updated) => setProposals((current) => current.map((item) => item.id === updated.id ? updated : item))} />
+                  </section>
+                )}
 
                 <div ref={messagesEndRef} />
               </div>
@@ -1262,49 +823,13 @@ export function CRMAgentConsole({ closeHref = "/dashboard" }: { closeHref?: stri
                     }
                   }}
                   placeholder="Ask about customers, surveys, emails, churn risk, feature requests, or this week's focus..."
-                  className={`min-h-[72px] resize-none border-0 bg-transparent px-4 py-4 text-base shadow-none focus-visible:ring-0 md:text-sm ${
-                    pendingAttachments.length || importFileName ? "pb-28" : "pb-16"
-                  }`}
+                  maxLength={4000}
+                  className="min-h-[72px] resize-none border-0 bg-transparent px-4 py-4 text-base shadow-none focus-visible:ring-0 md:text-sm"
                 />
-
-                {importFileName || pendingAttachments.length ? (
-                  <div className="absolute bottom-14 left-3 right-3 flex min-w-0 flex-wrap items-center gap-2 rounded-md border bg-muted/70 px-3 py-2 text-xs text-muted-foreground">
-                    {importing && importFileName ? (
-                      <span className="inline-flex min-w-0 items-center gap-2">
-                        <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin" />
-                        <span className="truncate">Importing {importFileName}</span>
-                      </span>
-                    ) : null}
-                    {pendingAttachments.map((attachment) => (
-                      <span key={attachment.id} className="inline-flex max-w-full items-center gap-2 rounded-md border bg-background px-2 py-1">
-                        <FileUp className="h-3.5 w-3.5 shrink-0" />
-                        <span className="truncate">{attachment.name}</span>
-                        <button
-                          type="button"
-                          className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
-                          onClick={() => setPendingAttachments((current) => current.filter((item) => item.id !== attachment.id))}
-                          aria-label={`Remove ${attachment.name}`}
-                        >
-                          <X className="h-3 w-3" />
-                        </button>
-                      </span>
-                    ))}
-                  </div>
-                ) : null}
 
                 <div className="flex items-center justify-between gap-3 border-t bg-muted/20 px-3 py-3">
                   <div className="flex min-w-0 items-center gap-1">
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon"
-                      className="h-8 w-8"
-                      onClick={() => importInputRef.current?.click()}
-                      disabled={importing || sending}
-                      aria-label="Upload CRM data"
-                    >
-                      <Paperclip className="h-4 w-4" />
-                    </Button>
+                    <CRMImportReview onImport={() => void loadAgent(activeChatId || undefined)} />
                     <Button
                       type="button"
                       variant={commandOpen ? "secondary" : "ghost"}
@@ -1319,13 +844,13 @@ export function CRMAgentConsole({ closeHref = "/dashboard" }: { closeHref?: stri
                       <Command className="h-4 w-4" />
                     </Button>
                     <span className="hidden truncate px-2 text-xs text-muted-foreground sm:inline">
-                      {pendingAttachments.length ? "File attached to next message" : importing ? "Importing CRM data" : "Shift+Enter for newline"}
+                      Shift+Enter for newline
                     </span>
                   </div>
 
                   <Button
                     onClick={() => void sendChat(input)}
-                    disabled={sending || importing || (!input.trim() && pendingAttachments.length === 0)}
+                    disabled={sending || !input.trim()}
                     className="h-8 px-3 transition-all hover:-translate-y-0.5"
                   >
                     {sending ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}

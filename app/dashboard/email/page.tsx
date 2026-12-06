@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useEffect } from "react"
+import { useState, useEffect, useCallback } from "react"
 import Link from "next/link"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -9,7 +9,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import EmailSend from "@/components/ui/email-send"
 import EmailView from "@/components/ui/email-view"
-import { MoreHorizontal, Plus, Search, ChevronLeft, ChevronRight, Link as LinkIcon, Wand2 } from "lucide-react"
+import { MoreHorizontal, Plus, Search, Link as LinkIcon } from "lucide-react"
 import { useToast } from "@/components/ui/use-toast"
 import { motion, easeOut } from "framer-motion"
 import { Badge } from "@/components/ui/badge"
@@ -36,17 +36,18 @@ export default function EmailPage() {
   const [placeholderText, setPlaceholderText] = useState("No emails found.")
   const [nextPageToken, setNextPageToken] = useState<string | null>(null)
   const [currentPageToken, setCurrentPageToken] = useState<string | null>(null)
-  const [pageHistory, setPageHistory] = useState<string[]>([]) // Stack for previous pages
   const [isLoading, setIsLoading] = useState(false)
   const [savedEmailIds, setSavedEmailIds] = useState<Set<string>>(new Set())
   const [checkedEmails, setCheckedEmails] = useState<Set<string>>(new Set())
   const [isSaving, setIsSaving] = useState(false)
+  const [inboxError, setInboxError] = useState("")
+  const [saveSummary, setSaveSummary] = useState("")
+  const [failedMessages, setFailedMessages] = useState<{ selection: string; error: string }[]>([])
   const [emailRelationships, setEmailRelationships] = useState<Map<string, any>>(new Map())
   const [relationships, setRelationships] = useState<any[]>([])
   const [selectedEmailForAttachment, setSelectedEmailForAttachment] = useState<any>(null)
   const [selectedRelationshipId, setSelectedRelationshipId] = useState<string>("")
   const [isAttachingEmail, setIsAttachingEmail] = useState(false)
-  const [isAutoSelecting, setIsAutoSelecting] = useState(false)
   const { toast } = useToast()
 
   const fadeUp = {
@@ -62,7 +63,6 @@ export default function EmailPage() {
     try {
       const response = await fetch("/api/email")
       const data = await response.json()
-      console.log(data.OAuth)
       if (response.ok) setOAuth(data.OAuth)
     } catch (err) {
       console.error("Fetch OAuth error:", err)
@@ -71,6 +71,7 @@ export default function EmailPage() {
 
   const fetchEmails = async (pageToken?: string | null, append: boolean = false) => {
     setIsLoading(true)
+    setInboxError("")
     try {
       const response = await fetch("/api/email", { 
         method: "POST",
@@ -92,10 +93,11 @@ export default function EmailPage() {
         }
         setNextPageToken(data.nextPageToken || null)
         setCurrentPageToken(pageToken || null)
-        console.log("Fetched emails:", newEmails.length, "Next page token:", data.nextPageToken)
+      } else {
+        setInboxError(data.error || "Could not list inbox headers")
       }
     } catch (err) {
-      console.error("Failed to fetch emails:", err)
+      setInboxError("Could not list inbox headers")
     } finally {
       setIsLoading(false)
     }
@@ -108,68 +110,45 @@ export default function EmailPage() {
   }
 
   const loadPreviousPage = () => {
-    // Gmail API doesn't support backwards pagination easily
-    // So we'll reset to the first page
     if (!isLoading) {
       setAllEmails([])
       setEmails([])
       setNextPageToken(null)
       setCurrentPageToken(null)
-      setPageHistory([])
       fetchEmails(null, false)
     }
   }
 
-  // Fetch saved email IDs and their relationships on component mount
-  const fetchSavedEmailIds = async () => {
+  const fetchSavedEmailIds = useCallback(async () => {
     try {
       const response = await fetch("/api/email/saved")
       if (response.ok) {
         const data = await response.json()
-        const savedIds = new Set<string>(data.savedEmailIds || [])
-        setSavedEmailIds(savedIds)
-        setCheckedEmails(savedIds) // Initialize checked emails with saved ones
-        
-        // Fetch relationships for saved emails
-        if (savedIds.size > 0) {
-          fetchEmailRelationships(Array.from<string>(savedIds))
-        }
+        setSavedEmailIds(new Set<string>(data.savedEmailIds || []))
       }
     } catch (err) {
       console.error("Failed to fetch saved email IDs:", err)
     }
-  }
+  }, [])
 
-  // Fetch relationships for emails
-  const fetchEmailRelationships = async (emailIds: string[]) => {
-    try {
-      const relationshipsMap = new Map<string, any>()
-      await Promise.all(
-        emailIds.map(async (emailId) => {
-          try {
-            const response = await fetch(`/api/email/relationships?emailId=${emailId}`)
-            if (response.ok) {
-              const data = await response.json()
-              if (data.relationship) {
-                relationshipsMap.set(emailId, data.relationship)
-              }
-            }
-          } catch (err) {
-            // Silently handle individual failures
-          }
-        })
-      )
-      setEmailRelationships(relationshipsMap)
-    } catch (err) {
-      console.error("Failed to fetch email relationships:", err)
-    }
-  }
-
-  // Update relationships when emails are saved
   useEffect(() => {
-    if (allEmails.length > 0 && savedEmailIds.size > 0) {
-      fetchEmailRelationships(Array.from(savedEmailIds))
-    }
+    const visibleSaved = allEmails.filter((email) => savedEmailIds.has(email.id))
+    const controller = new AbortController()
+    void Promise.all(visibleSaved.map(async (email) => {
+      try {
+        const response = await fetch(`/api/email/relationships?emailId=${encodeURIComponent(email.id)}`, { signal: controller.signal })
+        if (response.ok) {
+          const data = await response.json()
+          return [email.id, data.relationship] as const
+        }
+      } catch {
+        // A missing relationship does not prevent reading the saved message.
+      }
+      return [email.id, null] as const
+    })).then((entries) => {
+      if (!controller.signal.aborted) setEmailRelationships(new Map(entries))
+    })
+    return () => controller.abort()
   }, [savedEmailIds, allEmails])
 
   // Fetch all relationships for dropdown
@@ -185,240 +164,90 @@ export default function EmailPage() {
     }
   }
 
-  // Save/delete emails when checkboxes change
-  const handleEmailToggle = async (emailId: string, email: any, isChecked: boolean) => {
-    const newChecked = new Set(checkedEmails)
-    
-    if (isChecked) {
-      newChecked.add(emailId)
-    } else {
-      newChecked.delete(emailId)
-    }
-    
-    setCheckedEmails(newChecked)
-    setIsSaving(true)
-
-    try {
-      const emailsToSave: any[] = []
-      const emailIdsToDelete: string[] = []
-
-      // Determine what needs to be saved or deleted
-      if (isChecked) {
-        // Email is being checked - save it
-        emailsToSave.push(email)
-      } else {
-        // Email is being unchecked - delete it if it was previously saved
-        if (savedEmailIds.has(emailId)) {
-          emailIdsToDelete.push(emailId)
-        }
-      }
-
-      const response = await fetch("/api/email/saved", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          emailsToSave: emailsToSave.length > 0 ? emailsToSave : undefined,
-          emailIdsToDelete: emailIdsToDelete.length > 0 ? emailIdsToDelete : undefined,
-        }),
-      })
-
-      if (response.ok) {
-        const data = await response.json()
-        
-        // Update saved email IDs set
-        const updatedSavedIds = new Set(savedEmailIds)
-        data.saved?.forEach((id: string) => updatedSavedIds.add(id))
-        data.deleted?.forEach((id: string) => updatedSavedIds.delete(id))
-        setSavedEmailIds(updatedSavedIds)
-
-        if (isChecked) {
-          toast({
-            title: "Email saved",
-            description: "Email has been saved to the database.",
-          })
-        } else {
-          toast({
-            title: "Email removed",
-            description: "Email has been removed from the database.",
-          })
-        }
-      } else {
-        // Revert checkbox state on error
-        setCheckedEmails(checkedEmails)
-        toast({
-          title: "Error",
-          description: "Failed to save/delete email. Please try again.",
-          variant: "destructive",
-        })
-      }
-    } catch (err) {
-      console.error("Failed to save/delete email:", err)
-      // Revert checkbox state on error
-      setCheckedEmails(checkedEmails)
-      toast({
-        title: "Error",
-        description: "Failed to save/delete email. Please try again.",
-        variant: "destructive",
-      })
-    } finally {
-      setIsSaving(false)
-    }
+  const toggleSelection = (emailId: string, checked: boolean) => {
+    setFailedMessages((previous) => previous.filter((item) => item.selection !== emailId))
+    setCheckedEmails((previous) => {
+      const next = new Set(previous)
+      if (checked && next.size < 25) next.add(emailId)
+      if (!checked) next.delete(emailId)
+      return next
+    })
   }
 
-  // Sync checked emails when emails are loaded
-  useEffect(() => {
-    if (allEmails.length > 0 && savedEmailIds.size > 0) {
-      const newChecked = new Set<string>()
-      allEmails.forEach((email) => {
-        if (savedEmailIds.has(email.id)) {
-          newChecked.add(email.id)
-        }
-      })
-      setCheckedEmails(newChecked)
-    } else if (allEmails.length > 0 && savedEmailIds.size === 0) {
-      // Clear checked emails if no saved emails
-      setCheckedEmails(new Set())
-    }
-  }, [allEmails, savedEmailIds])
-
-  // Batch save/delete for select all
-  const handleSelectAll = async (checked: boolean) => {
-    if (isSaving) return
-
-    const visibleEmailIds = new Set(emails.map(e => e.id))
-    const emailsToSave: any[] = []
-    const emailIdsToDelete: string[] = []
-
-    if (checked) {
-      // Check all - save emails that aren't already saved
-      emails.forEach((email) => {
-        if (!savedEmailIds.has(email.id)) {
-          emailsToSave.push(email)
-        }
-      })
-    } else {
-      // Uncheck all - delete emails that are saved
-      emails.forEach((email) => {
-        if (savedEmailIds.has(email.id)) {
-          emailIdsToDelete.push(email.id)
-        }
-      })
-    }
-
-    if (emailsToSave.length === 0 && emailIdsToDelete.length === 0) {
-      // Just update UI state if nothing to save/delete
-      const newChecked = new Set(checkedEmails)
-      if (checked) {
-        visibleEmailIds.forEach(id => newChecked.add(id))
-      } else {
-        visibleEmailIds.forEach(id => newChecked.delete(id))
-      }
-      setCheckedEmails(newChecked)
-      return
-    }
-
+  const saveSelection = async (selections = [...checkedEmails]) => {
+    if (!selections.length || isSaving) return
     setIsSaving(true)
-    
-    // Optimistically update UI
-    const newChecked = new Set(checkedEmails)
-    if (checked) {
-      visibleEmailIds.forEach(id => newChecked.add(id))
-    } else {
-      visibleEmailIds.forEach(id => newChecked.delete(id))
-    }
-    setCheckedEmails(newChecked)
-
+    setSaveSummary("")
     try {
       const response = await fetch("/api/email/saved", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          emailsToSave: emailsToSave.length > 0 ? emailsToSave : undefined,
-          emailIdsToDelete: emailIdsToDelete.length > 0 ? emailIdsToDelete : undefined,
-        }),
-      })
-
-      if (response.ok) {
-        const data = await response.json()
-        
-        // Update saved email IDs set
-        const updatedSavedIds = new Set(savedEmailIds)
-        data.saved?.forEach((id: string) => updatedSavedIds.add(id))
-        data.deleted?.forEach((id: string) => updatedSavedIds.delete(id))
-        setSavedEmailIds(updatedSavedIds)
-
-        toast({
-          title: checked ? "Emails saved" : "Emails removed",
-          description: `${checked ? emailsToSave.length : emailIdsToDelete.length} email(s) ${checked ? 'saved' : 'removed'} from database.`,
-        })
-      } else {
-        // Revert on error
-        setCheckedEmails(checkedEmails)
-        toast({
-          title: "Error",
-          description: "Failed to save/delete emails. Please try again.",
-          variant: "destructive",
-        })
-      }
-    } catch (err) {
-      console.error("Failed to save/delete emails:", err)
-      // Revert on error
-      setCheckedEmails(checkedEmails)
-      toast({
-        title: "Error",
-        description: "Failed to save/delete emails. Please try again.",
-        variant: "destructive",
-      })
-    } finally {
-      setIsSaving(false)
-    }
-  }
-
-  const handleAutoSelectRelevantEmails = async () => {
-    if (isAutoSelecting || !OAuth) return
-    setIsAutoSelecting(true)
-    try {
-      const response = await fetch("/api/email/auto-select", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ maxResults: 75 }),
+        body: JSON.stringify({ selections }),
       })
       const data = await response.json()
-      if (!response.ok) throw new Error(data.error || "Failed to auto-select emails")
-
-      const selectedIds = new Set<string>((data.selected || []).map((email: any) => email.id))
-      const updatedSavedIds = new Set(savedEmailIds)
-      selectedIds.forEach((id) => updatedSavedIds.add(id))
-      ;(data.saved || []).forEach((id: string) => updatedSavedIds.add(id))
-      setSavedEmailIds(updatedSavedIds)
-
-      const updatedChecked = new Set(checkedEmails)
-      allEmails.forEach((email) => {
-        if (selectedIds.has(email.id)) updatedChecked.add(email.id)
-      })
-      setCheckedEmails(updatedChecked)
-
-      toast({
-        title: "Relevant emails selected",
-        description: `${data.selected?.length || 0} relevant email(s) found. ${data.saved?.length || 0} new email(s) saved for analysis.`,
-      })
-    } catch (error: any) {
-      toast({
-        title: "Auto-select failed",
-        description: error?.message || "Could not select relevant emails.",
-        variant: "destructive",
-      })
+      if (!response.ok) throw new Error(data.error || "Could not save selected messages")
+      const saved: string[] = data.saved || []
+      const failed = data.items.filter((item: { saved: boolean }) => !item.saved)
+      setSavedEmailIds((previous) => new Set([...previous, ...saved]))
+      setCheckedEmails((previous) => new Set([...previous].filter((id) => !saved.includes(id))))
+      setFailedMessages(failed)
+      const count = data.checked === 1 ? "1 selected message" : `${data.checked} selected messages`
+      setSaveSummary(`${count} checked. ${data.queueUpdated === false
+        ? "Refresh Needs follow-up to check relationships." : `${data.needsRelationship} ${data.needsRelationship === 1 ? "needs" : "need"} a relationship.`}`)
+    } catch (error) {
+      toast({ title: error instanceof Error ? error.message : "Could not save messages", variant: "destructive" })
     } finally {
-      setIsAutoSelecting(false)
+      setIsSaving(false)
     }
   }
+
+  const removeSavedMessage = async (emailId: string) => {
+    try {
+      const response = await fetch("/api/email/saved", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ emailIdsToDelete: [emailId] }),
+      })
+      if (!response.ok) throw new Error()
+      setSavedEmailIds((previous) => new Set([...previous].filter((id) => id !== emailId)))
+      setEmailRelationships((previous) => new Map([...previous].filter(([id]) => id !== emailId)))
+      toast({ title: "Message removed from CRM analysis" })
+    } catch {
+      toast({ title: "Could not remove message", variant: "destructive" })
+    }
+  }
+
+  const openMessage = useCallback(async (id: string, source = false, signal?: AbortSignal) => {
+    try {
+      const response = await fetch(`/api/email/saved?${source ? "source" : "selection"}=${encodeURIComponent(id)}`, { signal })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.error || "Source message unavailable")
+      const message = data.message
+      setShowEmailViewComponent({
+        id: message.gmail_message_id, messageId: message.rfc_message_id, fromEmail: message.sender_email,
+        from: message.sender_name || message.sender_email, subject: message.subject, to: message.recipient_to,
+        date: new Date(message.date).toLocaleDateString(), html: message.content_html, content: message.content_text,
+        savedSource: source,
+      })
+    } catch (error) {
+      if (!signal?.aborted) toast({ title: error instanceof Error ? error.message : "Source message unavailable", variant: "destructive" })
+    }
+  }, [toast])
 
   useEffect(() => {
     getOauth()
     fetchEmails()
     fetchSavedEmailIds()
     fetchRelationships()
-  }, [])
+  }, [fetchSavedEmailIds])
+
+  useEffect(() => {
+    const source = new URLSearchParams(window.location.search).get("source")
+    if (!source) return
+    const controller = new AbortController()
+    void openMessage(source, true, controller.signal)
+    return () => controller.abort()
+  }, [openMessage])
 
   // Handle manual email attachment to relationship
   const handleAttachEmailToRelationship = async () => {
@@ -448,12 +277,13 @@ export default function EmailPage() {
         setSelectedEmailForAttachment(null)
         setSelectedRelationshipId("")
       } else {
-        throw new Error("Failed to attach email")
+        const data = await response.json().catch(() => ({}))
+        throw new Error(data.error || "Failed to attach email")
       }
     } catch (err) {
       toast({
         title: "Error",
-        description: "Failed to attach email to relationship",
+        description: err instanceof Error ? err.message : "Failed to attach email to relationship",
         variant: "destructive",
       })
     } finally {
@@ -538,18 +368,34 @@ export default function EmailPage() {
           <Input placeholder="Search emails..." value={search} onChange={(e) => setSearch(e.target.value)} className="pl-10" />
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
         </div>
-        <Button variant="outline" className="gap-2" disabled={!OAuth || isAutoSelecting} onClick={handleAutoSelectRelevantEmails}>
-          <Wand2 className="h-4 w-4" />
-          {isAutoSelecting ? "Selecting..." : "Auto-select relevant"}
-        </Button>
       </motion.div>
+
+      <div className="flex flex-wrap items-center gap-3">
+        <Button className="min-h-11" disabled={!checkedEmails.size || isSaving} onClick={() => void saveSelection()}>
+          Save selected messages
+        </Button>
+        <span>{checkedEmails.size} of 25 selected</span>
+        {checkedEmails.size > 0 && <Button variant="outline" disabled={isSaving} onClick={() => {
+          setCheckedEmails(new Set())
+          setFailedMessages([])
+        }}>Clear selection</Button>}
+        {failedMessages.length > 0 && (
+          <Button variant="outline" disabled={isSaving} onClick={() => void saveSelection(failedMessages.map((item) => item.selection))}>
+            Retry failed messages ({failedMessages.length})
+          </Button>
+        )}
+      </div>
+      {saveSummary && <p role="status">{saveSummary} <Link href="/dashboard" className="underline">Needs follow-up</Link></p>}
+      {failedMessages.length > 0 && <ul role="alert" className="list-inside list-disc text-destructive">
+        {failedMessages.map((item) => <li key={item.selection}>{allEmails.find((email) => email.id === item.selection)?.subject || "Selected message"} · {item.error}</li>)}
+      </ul>}
+      {inboxError && <p role="alert" className="text-destructive">{inboxError}</p>}
 
       <motion.div className="overflow-x-auto rounded-lg border bg-background shadow-sm" variants={fade}>
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead className="w-12">
-              </TableHead>
+              <TableHead className="w-24">Select to save</TableHead>
               <TableHead>Sender</TableHead>
               <TableHead>Subject</TableHead>
               <TableHead>Date</TableHead>
@@ -575,13 +421,14 @@ export default function EmailPage() {
                 return (
                   <TableRow key={email.id}>
                     <TableCell>
-                      <Checkbox
-                        checked={checkedEmails.has(email.id)}
-                        onCheckedChange={(checked) => {
-                          handleEmailToggle(email.id, email, checked as boolean)
-                        }}
-                        disabled={isSaving}
-                      />
+                      {savedEmailIds.has(email.id) ? <span className="text-sm">Saved</span> : (
+                        <Checkbox
+                          aria-label={`Select ${email.subject || "message"}`}
+                          checked={checkedEmails.has(email.id)}
+                          onCheckedChange={(checked) => toggleSelection(email.id, checked === true)}
+                          disabled={isSaving || (checkedEmails.size >= 25 && !checkedEmails.has(email.id))}
+                        />
+                      )}
                     </TableCell>
                     <TableCell>{email.from}</TableCell>
                     <TableCell>
@@ -603,12 +450,15 @@ export default function EmailPage() {
                           </Button>
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="end">
-                          <DropdownMenuItem onClick={() => setShowEmailViewComponent(email)}>
-                            View
+                          <DropdownMenuItem disabled={!savedEmailIds.has(email.id)} onSelect={() => void openMessage(email.id)}>
+                            View saved message
+                          </DropdownMenuItem>
+                          <DropdownMenuItem disabled={!savedEmailIds.has(email.id)} onSelect={() => void removeSavedMessage(email.id)}>
+                            Remove from analysis
                           </DropdownMenuItem>
                           <Dialog>
                             <DialogTrigger asChild>
-                              <DropdownMenuItem onSelect={(e) => {
+                              <DropdownMenuItem disabled={!savedEmailIds.has(email.id)} onSelect={(e) => {
                                 e.preventDefault()
                                 setSelectedEmailForAttachment(email)
                                 setSelectedRelationshipId(attachedRelationship?.id || "")
@@ -675,11 +525,11 @@ export default function EmailPage() {
         </Table>
         
         {!search && OAuth && (
-          <div className="flex items-center justify-between p-4 border-t">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t p-4">
             <Button
               variant="outline"
               onClick={loadPreviousPage}
-              disabled={isLoading || allEmails.length <= 10}
+              disabled={isLoading || (!currentPageToken && !inboxError)}
               className="flex items-center gap-2"
             >
               Reset to First Page

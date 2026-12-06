@@ -1,5 +1,6 @@
 import { type NextRequest, NextResponse } from "next/server"
 import OpenAI from "openai"
+import { reviewProposal, ReviewError } from "@/lib/crm-review"
 import { getCurrentUser } from "@/lib/supabase/auth"
 import { supabaseAdmin as supabase } from "@/lib/supabase/server"
 import { INTERACTIVE_PROMPT_SYSTEM_GUIDE } from "@/lib/agent-interactive-prompts"
@@ -8,13 +9,10 @@ import {
   DEFAULT_AGENT_SKILLS,
   buildCRMAgentContext,
   callCRMTool,
-  executeCRMAction,
   formatAgentContext,
   openAIToolNameToCRM,
-  rejectCRMAction,
-  saveCRMActionProposal,
   type CRMAgentContext,
-  type CRMActionProposal,
+  type UserContext,
 } from "@/lib/crm-agent-tools"
 
 export const runtime = "nodejs"
@@ -22,12 +20,20 @@ export const runtime = "nodejs"
 const client = new OpenAI({
   apiKey: process.env.OPENROUTER_KEY || "",
   baseURL: "https://openrouter.ai/api/v1",
+  maxRetries: 0,
 })
 
 const MODEL = process.env.OPENROUTER_MODEL || "z-ai/glm-5.3-flash"
 const MAX_STORED_MESSAGES = 44
 const MAX_CONTEXT_CHARS = 12000
 const COMPRESS_BATCH = 12
+const MODEL_ROUNDS = 4
+const MODEL_DEADLINE_MS = 28_000
+const MODEL_OUTPUT_TOKENS = 900
+const MODEL_REQUEST_BYTES = 24_000
+const MAX_TOOL_CALLS = 6
+const MAX_MODEL_COST_USD = 0.12
+const MAX_PROVIDER_PRICE = { prompt: 1, completion: 2, request: 0 }
 
 const SYSTEM_PROMPT = `
 You are SleekCRM Agent, an approval-gated CRM operator.
@@ -37,7 +43,7 @@ Core loop:
 2. Summarize only what the tools return. Do not pre-generate insight lists or analysis dumps.
 3. Guide the user with short answers and interactive choices (yes/no, single-choice, or multi-choice buttons) for the next step.
 4. Recommend concrete CRM tasks, draft messages, draft reports, draft automations, donor follow-ups, event follow-ups, and record updates with reasoning and evidence.
-5. Ask for approval before external or destructive action.
+5. Propose changes for review in the app. Email drafts are for manual handoff.
 6. After approval, summarize execution result.
 
 Rules:
@@ -45,12 +51,12 @@ Rules:
 - Never invent customers, quotes, counts, survey answers, emails, or analysis results.
 - Query Supabase with CRM MCP tools when record details are needed. Do not ask the user for data that tools can fetch.
 - Run analysis tools only when the user's question requires them. Do not volunteer broad insight reports.
-- For common intents, prefer typed tools: find_customer, create_native_survey, prepare_email_to_customer, send_approved_email, update_customer_profile, and prepare_donor_research.
+- Use the typed tools to find records and prepare proposals.
 - Treat native surveys as the primary feedback workflow. Treat forms as generic CRM intake until publishing is complete.
 - Fundraising should focus on donor research, connection, and follow-up. Donations are supporting records; do not imply payment processing is active.
 - DonorSearch is readiness-gated. Do not claim live enrichment unless credentials and private API docs are configured server-side.
 - Do not dump broad record lists into the answer. Query narrowly and summarize.
-- You may update scoped CRM records when the user explicitly asks for cleanup/import/update work.
+- The tool interface cannot execute CRM changes or send email.
 - Prefer direct, operational writing.
 - If cached analysis was used, mention that it came from the recent Supabase analysis cache.
 - If evidence is thin, say what data is missing and offer the smallest next step as an interactive choice.
@@ -86,12 +92,7 @@ type AssistantChat = {
   updated_at: string
 }
 
-type ChatMessage = {
-  role: "system" | "user" | "assistant" | "tool"
-  content: string
-  tool_call_id?: string
-  tool_calls?: any[]
-}
+type ChatMessage = OpenAI.Chat.Completions.ChatCompletionMessageParam
 
 async function listChats(userId: string): Promise<AssistantChat[]> {
   const { data, error } = await supabase
@@ -218,36 +219,14 @@ function shouldCompress(messages: DbMessage[]) {
   return messages.length > MAX_STORED_MESSAGES || totalChars(messages) > MAX_CONTEXT_CHARS
 }
 
-async function mergeSummaries(prev: string, transcript: string): Promise<string> {
-  try {
-    if (!process.env.OPENROUTER_KEY) throw new Error("OPENROUTER_KEY is missing")
-    const response = await client.chat.completions.create({
-      model: MODEL,
-      temperature: 0.2,
-      messages: [
-        {
-          role: "system",
-          content:
-            "Compress CRM agent chat history. Preserve goals, grounded findings, proposed actions, approvals, rejected actions, and open questions. Plain text only.",
-        },
-        { role: "user", content: `Prior summary:\n${prev || "(none)"}\n\nTranscript:\n${transcript.slice(0, 12000)}` },
-      ],
-    })
-    const out = response.choices[0]?.message?.content?.trim()
-    if (out) return out
-  } catch (error) {
-    console.warn("mergeSummaries fallback:", error)
-  }
-  return [prev, transcript.slice(0, 4000)].filter(Boolean).join("\n---\n").slice(0, 8000)
-}
-
 async function ensureWithinLimits(chatId: string) {
   for (let round = 0; round < 20; round += 1) {
     const messages = await listMessages(chatId)
     if (!shouldCompress(messages)) break
     const batch = messages.slice(0, Math.min(COMPRESS_BATCH, messages.length))
     const transcript = batch.map((message) => `${message.role}: ${message.content}`).join("\n")
-    const merged = await mergeSummaries(await getRollingSummary(chatId), transcript)
+    const prior = await getRollingSummary(chatId)
+    const merged = [prior, transcript].filter(Boolean).join("\n---\n").slice(-8000)
     await setRollingSummary(chatId, merged)
     await supabase.from("analytics_assistant_messages").delete().in("id", batch.map((message) => message.id))
   }
@@ -291,53 +270,84 @@ function parseToolArguments(value: string | null | undefined) {
 
 function toolResultText(result: unknown) {
   const text = typeof result === "string" ? result : JSON.stringify(result, null, 2)
-  return text.length > 16000 ? `${text.slice(0, 16000)}\n...[truncated]` : text
+  return text.length > 3000 ? `${text.slice(0, 3000)}\n...[truncated]` : text
 }
 
 async function runAgentCompletion(params: {
-  user: any
+  user: UserContext
   request: NextRequest
   messages: ChatMessage[]
+  onProgress?: (message: string) => void
 }) {
-  const messages: any[] = [...params.messages]
+  const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [...params.messages]
+  const signal = AbortSignal.any([params.request.signal, AbortSignal.timeout(MODEL_DEADLINE_MS)])
+  const traceId = crypto.randomUUID()
+  const startedAt = Date.now()
+  let totalCost = 0
+  let calls = 0
+  let outcome = "budget"
+  let costReported = true
 
-  for (let round = 0; round < 8; round += 1) {
-    const response = await client.chat.completions.create({
-      model: MODEL,
-      messages,
-      temperature: 0.35,
-      tools: CRM_OPENAI_TOOLS as any,
-      tool_choice: "auto",
-    })
+  try {
+    for (let round = 0; round < MODEL_ROUNDS; round += 1) {
+      const tools = CRM_OPENAI_TOOLS
+      const requestBytes = Buffer.byteLength(JSON.stringify({ messages, tools }))
+      const estimatedCost = (requestBytes * MAX_PROVIDER_PRICE.prompt + MODEL_OUTPUT_TOKENS * MAX_PROVIDER_PRICE.completion) / 1_000_000
+      if (signal.aborted || requestBytes > MODEL_REQUEST_BYTES || totalCost + estimatedCost > MAX_MODEL_COST_USD) break
+      params.onProgress?.(round === 0 ? "Reading CRM context" : "Reviewing tool results")
+      const response = await client.chat.completions.create({
+        model: MODEL,
+        messages,
+        temperature: 0.35,
+        max_tokens: MODEL_OUTPUT_TOKENS,
+        tools,
+        tool_choice: "auto",
+        provider: { max_price: MAX_PROVIDER_PRICE, require_parameters: true },
+      } as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming, { signal })
 
-    const message = response.choices[0]?.message as any
-    const toolCalls = message?.tool_calls || []
-    if (!toolCalls.length) return typeof message?.content === "string" ? message.content.trim() : ""
-
-    messages.push({
-      role: "assistant",
-      content: message.content || "",
-      tool_calls: toolCalls,
-    })
-
-    for (const toolCall of toolCalls) {
-      const toolName = openAIToolNameToCRM(toolCall.function?.name || "")
-      const args = parseToolArguments(toolCall.function?.arguments)
-      let result: unknown
-      try {
-        result = await callCRMTool(params.user, toolName, args, params.request)
-      } catch (error: any) {
-        result = { error: error?.message || "Tool call failed" }
+      const usage = response.usage as (typeof response.usage & { cost?: number })
+      const hasCost = typeof usage?.cost === "number" && Number.isFinite(usage.cost)
+      costReported = costReported && hasCost
+      totalCost += hasCost ? usage!.cost! : estimatedCost
+      const message = response.choices[0]?.message
+      const toolCalls = message?.tool_calls || []
+      if (!toolCalls.length) {
+        outcome = "finished"
+        return message?.content?.trim() || ""
       }
-      messages.push({
-        role: "tool",
-        tool_call_id: toolCall.id,
-        content: toolResultText(result),
-      })
-    }
-  }
+      if (calls + toolCalls.length > MAX_TOOL_CALLS || round === MODEL_ROUNDS - 1) break
 
-  return "I reached the CRM tool-call limit before finishing. Narrow the request or approve a specific action."
+      messages.push({ role: "assistant", content: message?.content || "", tool_calls: toolCalls })
+      for (const toolCall of toolCalls) {
+        if (signal.aborted) break
+        if (toolCall.type !== "function") continue
+        calls += 1
+        const toolName = openAIToolNameToCRM(toolCall.function.name)
+        const allowedTool = CRM_OPENAI_TOOLS.some((tool) => tool.function.name === toolCall.function.name)
+        const toolStartedAt = Date.now()
+        const args = parseToolArguments(toolCall.function.arguments)
+        let result: unknown
+        let status = "complete"
+        try {
+          params.onProgress?.("Checking CRM records")
+          result = await callCRMTool(params.user, toolName, args, params.request)
+        } catch {
+          status = "failed"
+          result = { error: "CRM tool could not complete. Check its inputs or try a narrower request." }
+        }
+        console.info(JSON.stringify({ event: "crm_agent.tool", traceId, tool: allowedTool ? toolName : "unknown",
+          status, elapsedMs: Date.now() - toolStartedAt }))
+        messages.push({ role: "tool", tool_call_id: toolCall.id, content: toolResultText(result) })
+      }
+    }
+    return "I reached the CRM request budget. Try a narrower question."
+  } catch (error) {
+    outcome = signal.aborted ? "timeout" : "failed"
+    throw error
+  } finally {
+    console.info(JSON.stringify({ event: "crm_agent.run", traceId, outcome, toolCalls: calls,
+      elapsedMs: Date.now() - startedAt, costUsd: totalCost, measuredCost: costReported }))
+  }
 }
 
 function extractNamedTarget(prompt: string, verbs: string[]) {
@@ -408,32 +418,17 @@ function directWorkflowReply(results: DirectWorkflowResult[]) {
   )
 }
 
-function modelFailureReply(error: unknown, context: CRMAgentContext | null) {
-  const message = error instanceof Error ? error.message : "Unknown model error"
-  const dataLine = context
-    ? `CRM data loaded: ${context.snapshot.customerCount} customers, ${context.snapshot.surveyCount} surveys, ${context.snapshot.emailCount} saved emails.`
-    : "CRM data did not load."
-  return `Agent model failed: ${message}\n${dataLine}\nNo fallback answer was generated. Fix model/API configuration or use a direct task like "create a survey" or "email Dan".`
+function modelFailureReply(error: unknown) {
+  if (error instanceof Error && (error.name === "AbortError" || error.name === "APIUserAbortError")) {
+    return "The agent reached its time limit. Try a narrower CRM question."
+  }
+  return "The agent model is unavailable. You can still review proposals, import contacts, and work from the follow-up queue."
 }
 
 async function runDirectWorkflows(user: any, prompt: string, request: NextRequest): Promise<DirectWorkflowResult[]> {
   const results: DirectWorkflowResult[] = []
-  const wantsSurvey = /\b(create|make|build|draft|launch)\b[\s\S]{0,80}\bsurvey\b|\bsurvey\b[\s\S]{0,80}\b(create|make|build|draft|launch)\b/i.test(prompt)
-  const wantsEmail = /\b(email|send email|draft email|write email)\b/i.test(prompt)
+  const wantsEmail = /^(?:please\s+)?(?:email|send (?:an? )?email to|draft (?:an? )?email (?:to|for)|write (?:an? )?email (?:to|for))\s+/i.test(prompt)
   const wantsDonorResearch = /\b(donor research|research donor|research this donor|donorsearch|wealth screen|wealth screening)\b/i.test(prompt)
-
-  if (wantsSurvey) {
-    try {
-      const payload = parseToolPayload(await callCRMTool(user, "crm.create_native_survey", { topic: prompt }, request))
-      results.push({
-        kind: "survey",
-        ok: Boolean(payload.ok),
-        message: payload.survey?.title ? `Created "${payload.survey.title}".` : payload.message || payload.error || "Survey workflow completed.",
-      })
-    } catch (error: any) {
-      results.push({ kind: "survey", ok: false, message: error?.message || "Survey creation failed." })
-    }
-  }
 
   if (wantsEmail) {
     const target = extractNamedTarget(prompt, ["email", "send email", "draft email", "write email"])
@@ -523,9 +518,11 @@ export async function POST(request: NextRequest) {
 
     const body = (await request.json().catch(() => ({}))) as {
       content?: string
-      mode?: "chat" | "execute_action" | "reject_action" | "save_action" | "refresh" | "new_chat"
+      mode?: "chat" | "execute_action" | "reject_action" | "save_action" | "undo_action" | "record_delivery" | "record_unsent" | "refresh" | "new_chat"
       chatId?: string
-      action?: CRMActionProposal
+      proposalId?: string
+      revision?: number
+      edits?: unknown
       enabledSkills?: string[]
       stream?: boolean
     }
@@ -552,84 +549,20 @@ export async function POST(request: NextRequest) {
       })
     }
 
-    if (mode === "execute_action") {
-      if (!body.action) return NextResponse.json({ error: "action is required" }, { status: 400 })
-      const result = await executeCRMAction(user, body.action, request)
-      const context = await buildCRMAgentContext(user, `execution result for ${body.action.title}`, request)
-      const chat = await resolveChat(user.id, body.chatId, "CRM agent session")
-
-      const confirmation = result.ok
-        ? `Completed action: ${body.action.title}. ${result.message}`
-        : `Action failed: ${body.action.title}. ${result.error}`
-
-      if (chat) {
-        await supabase.from("analytics_assistant_messages").insert({
-          user_id: user.id,
-          chat_id: chat.id,
-          role: "assistant",
-          content: confirmation,
-          created_at: new Date().toISOString(),
-        })
-        await touchChat(chat.id)
+    if (mode === "execute_action" || mode === "reject_action" || mode === "save_action" || mode === "undo_action" || mode === "record_delivery" || mode === "record_unsent") {
+      try {
+        const proposal = await reviewProposal(user, mode, body.proposalId, body.revision, body.edits)
+        return NextResponse.json({ proposal })
+      } catch (error) {
+        if (error instanceof ReviewError) return NextResponse.json({ error: error.message }, { status: error.status })
+        throw error
       }
-
-      const chats = await serializeChats(user.id)
-      const messages = chat ? await listMessages(chat.id) : []
-      return NextResponse.json({
-        reply: confirmation,
-        result,
-        context,
-        workspace: context,
-        toolStatuses: context.statuses,
-        proposals: context.proposals,
-        chats,
-        activeChatId: chat?.id || null,
-        messages: messages.map((message) => ({ id: message.id, role: message.role, content: message.content, created_at: message.created_at })),
-      })
-    }
-
-    if (mode === "reject_action") {
-      if (!body.action?.id) return NextResponse.json({ error: "action.id is required" }, { status: 400 })
-      await rejectCRMAction(user, body.action.id)
-      const context = await buildCRMAgentContext(user, "action rejected", request)
-      const chat = await resolveChat(user.id, body.chatId, "CRM agent session")
-      if (chat) {
-        await supabase.from("analytics_assistant_messages").insert({
-          user_id: user.id,
-          chat_id: chat.id,
-          role: "assistant",
-          content: `Rejected action: ${body.action.title}`,
-          created_at: new Date().toISOString(),
-        })
-        await touchChat(chat.id)
-      }
-      const chats = await serializeChats(user.id)
-      const messages = chat ? await listMessages(chat.id) : []
-      return NextResponse.json({
-        context,
-        workspace: context,
-        toolStatuses: context.statuses,
-        proposals: context.proposals,
-        chats,
-        activeChatId: chat?.id || null,
-        messages: messages.map((message) => ({ id: message.id, role: message.role, content: message.content, created_at: message.created_at })),
-      })
-    }
-
-    if (mode === "save_action") {
-      if (!body.action?.id) return NextResponse.json({ error: "action.id is required" }, { status: 400 })
-      await saveCRMActionProposal(user, body.action)
-      const context = await buildCRMAgentContext(user, `saved action ${body.action.title}`, request)
-      return NextResponse.json({
-        context,
-        workspace: context,
-        toolStatuses: context.statuses,
-        proposals: context.proposals,
-      })
     }
 
     const content = typeof body.content === "string" ? body.content.trim() : ""
-    if (!content) return NextResponse.json({ error: "content is required for chat messages" }, { status: 400 })
+    if (!content || content.length > 4000) {
+      return NextResponse.json({ error: "Enter a message between 1 and 4000 characters" }, { status: 400 })
+    }
 
     const directResults = await runDirectWorkflows(user, content, request)
     const firstTitle = content.length > 8 ? content : "CRM agent session"
@@ -719,15 +652,15 @@ export async function POST(request: NextRequest) {
             let modelError: unknown = null
             try {
               if (!process.env.OPENROUTER_KEY) throw new Error("OPENROUTER_KEY is missing")
-              reply = await runAgentCompletion({ user, request, messages: inputMessages })
+              reply = await runAgentCompletion({ user, request, messages: inputMessages, onProgress: (message) => send("progress", { message }) })
               if (reply) send("delta", { delta: reply })
             } catch (error) {
               modelError = error
-              console.warn("Assistant stream failed:", error)
+              console.warn("Assistant stream model unavailable")
             }
 
             if (!reply) {
-              reply = modelFailureReply(modelError || new Error("Model returned empty reply"), context)
+              reply = modelFailureReply(modelError)
               send("delta", { delta: reply })
             }
 
@@ -742,7 +675,9 @@ export async function POST(request: NextRequest) {
             await touchChat(chat.id)
             await ensureWithinLimits(chat.id)
 
-            const [updatedMessages, chats, updatedChat] = await Promise.all([listMessages(chat.id), serializeChats(user.id), getChat(user.id, chat.id)])
+            const [updatedMessages, chats, updatedChat, updatedContext] = await Promise.all([
+              listMessages(chat.id), serializeChats(user.id), getChat(user.id, chat.id), buildCRMAgentContext(user, content),
+            ])
 
             send("done", {
               reply,
@@ -755,10 +690,10 @@ export async function POST(request: NextRequest) {
               chats,
               activeChatId: chat.id,
               chat: updatedChat,
-              context,
-              workspace: context,
-              toolStatuses: context.statuses,
-              proposals: context.proposals,
+              context: updatedContext,
+              workspace: updatedContext,
+              toolStatuses: updatedContext.statuses,
+              proposals: updatedContext.proposals,
               skills: DEFAULT_AGENT_SKILLS,
             })
             controller.close()
@@ -781,10 +716,10 @@ export async function POST(request: NextRequest) {
       reply = await runAgentCompletion({ user, request, messages: inputMessages })
     } catch (error) {
       modelError = error
-      console.warn("Assistant model failed:", error)
+      console.warn("Assistant model unavailable")
     }
 
-    if (!reply) reply = modelFailureReply(modelError || new Error("Model returned empty reply"), context)
+    if (!reply) reply = modelFailureReply(modelError)
 
     await supabase.from("analytics_assistant_messages").insert({
       user_id: user.id,
@@ -797,7 +732,9 @@ export async function POST(request: NextRequest) {
     await touchChat(chat.id)
     await ensureWithinLimits(chat.id)
 
-    const [updatedMessages, chats, updatedChat] = await Promise.all([listMessages(chat.id), serializeChats(user.id), getChat(user.id, chat.id)])
+    const [updatedMessages, chats, updatedChat, updatedContext] = await Promise.all([
+      listMessages(chat.id), serializeChats(user.id), getChat(user.id, chat.id), buildCRMAgentContext(user, content),
+    ])
 
     return NextResponse.json({
       reply,
@@ -810,10 +747,10 @@ export async function POST(request: NextRequest) {
       chats,
       activeChatId: chat.id,
       chat: updatedChat,
-      context,
-      workspace: context,
-      toolStatuses: context.statuses,
-      proposals: context.proposals,
+      context: updatedContext,
+      workspace: updatedContext,
+      toolStatuses: updatedContext.statuses,
+      proposals: updatedContext.proposals,
       skills: DEFAULT_AGENT_SKILLS,
     })
   } catch (error) {

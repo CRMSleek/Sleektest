@@ -225,7 +225,7 @@ export default function LoginPage() {
                 transition={{ delay: 0.8, duration: 0.5 }}
               >
                 <p className="text-gray-400">
-                  Don't have an account?{" "}
+                  Don&apos;t have an account?{" "}
                   <Link href="/register" className="text-blue-400 hover:text-blue-300 font-semibold transition-colors">
                     Sign up
                   </Link>

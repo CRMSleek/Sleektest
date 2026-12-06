@@ -19,7 +19,6 @@ interface EmailSendProps {
 }
 
 function EmailSend({ isOpen, onClose, mode = 'compose', originalEmail }: EmailSendProps) {
-  if (!isOpen) return null
   const [OAuth, setOAuth] = useState(true)
   const [subject, setSubject] = useState("")
   const [to, setTo] = useState("")
@@ -148,7 +147,7 @@ function EmailSend({ isOpen, onClose, mode = 'compose', originalEmail }: EmailSe
           bcc: bcc || undefined,
           mode,
           originalEmailId: mode !== "compose" ? originalEmail?.id : undefined,
-          threadId: mode === "reply" ? originalEmail?.threadId : undefined,
+          messageId: mode === "reply" ? originalEmail?.messageId : undefined,
         })
       );
   
@@ -167,7 +166,7 @@ function EmailSend({ isOpen, onClose, mode = 'compose', originalEmail }: EmailSe
         console.log("Email sent successfully");
         toast({
           title: "Email sent",
-          description: "Your email has been sent successfully.",
+          description: responseJson.warning || "Your email has been sent successfully.",
         });
         setTo("");
         setSubject("");
@@ -196,6 +195,8 @@ function EmailSend({ isOpen, onClose, mode = 'compose', originalEmail }: EmailSe
     }
   };
 
+
+  if (!isOpen) return null
 
   if (!editor) {
     return null

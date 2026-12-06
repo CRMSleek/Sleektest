@@ -1,6 +1,8 @@
 import { type NextRequest, NextResponse } from "next/server"
 import { supabaseAdmin as supabase } from "@/lib/supabase/server"
 import { getCurrentUser } from "@/lib/supabase/auth"
+import { z } from "zod"
+import { linkRelationshipForUser } from "@/lib/crm-platform"
 import { nanoid } from "nanoid"
 
 // GET: Fetch all relationships for the current user or get relationship for specific email
@@ -13,6 +15,37 @@ export async function GET(request: NextRequest) {
 
     const { searchParams } = new URL(request.url)
     const emailId = searchParams.get('emailId')
+
+    if (user.business.follow_up_pilot_enabled) {
+      if (emailId) {
+        const { data: email, error } = await supabase.from("emails").select("id")
+          .eq("user_id", user.id).eq("gmail_message_id", emailId).eq("explicitly_selected", true).maybeSingle()
+        if (error) throw error
+        if (!email) return NextResponse.json({ relationship: null })
+        const { data: activity, error: activityError } = await supabase.from("activities")
+          .select("crm_records(id, display_name, values)").eq("business_id", user.business.id)
+          .eq("actor_user_id", user.id).eq("source_type", "selected_email").eq("source_id", email.id).maybeSingle()
+        if (activityError) throw activityError
+        const record = activity?.crm_records as unknown as { id: string; display_name: string; values: Record<string, string> } | null
+        return NextResponse.json({ relationship: record && { ...record.values, id: record.id, name: record.display_name } })
+      }
+
+      const sender = searchParams.get("forSender")?.trim().toLowerCase()
+      const base = () => supabase.from("crm_records")
+        .select("id, display_name, values, crm_object_types!inner(api_name)").eq("business_id", user.business.id)
+        .eq("crm_object_types.api_name", "people").eq("lifecycle_status", "active").order("display_name")
+      const { data, error } = await base().limit(200)
+      if (sender && data) {
+        const { data: exact, error: exactError } = await base().ilike("values->>email", sender.replace(/[%_\\]/g, "\\$&")).limit(200)
+        if (exactError) throw exactError
+        const known = new Set(exact?.map((person) => person.id))
+        data.splice(0, data.length, ...(exact || []), ...data.filter((person) => !known.has(person.id)))
+      }
+      if (error) throw error
+      return NextResponse.json({ relationships: (data || []).map((record) => ({
+        ...record.values, id: record.id, name: record.display_name,
+      })) })
+    }
 
     // If emailId provided, fetch relationship for that email
     if (emailId) {
@@ -57,11 +90,44 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
     }
 
-    const { emailId, relationshipId } = await request.json()
+    const { emailId, relationshipId, createPerson } = await request.json()
 
-    if (!emailId || !relationshipId) {
+    if (!emailId || (!relationshipId && createPerson !== true)) {
       return NextResponse.json({ error: "Email ID and relationship ID are required" }, { status: 400 })
     }
+
+    if (user.business?.follow_up_pilot_enabled) {
+      if (typeof emailId !== "string" || (createPerson !== true && !z.string().uuid().safeParse(relationshipId).success)) {
+        return NextResponse.json({ error: "Select a valid email and relationship" }, { status: 400 })
+      }
+      const { data: email, error } = await supabase.from("emails").select("id, subject, sender_name, sender_email")
+        .eq("user_id", user.id).eq("gmail_message_id", emailId).eq("explicitly_selected", true).maybeSingle()
+      if (error) throw error
+      if (!email) return NextResponse.json({ error: "Save this message before linking it" }, { status: 409 })
+
+      let personId = relationshipId
+      if (createPerson === true) {
+        const sender = z.string().email().safeParse(email.sender_email?.trim().toLowerCase())
+        if (!sender.success) return NextResponse.json({ error: "This message has no valid sender address" }, { status: 400 })
+        const { data: person, error: createError } = await supabase.rpc("create_follow_up_person", {
+          p_business: user.business.id, p_actor: user.id, p_source: email.id,
+        })
+        if (createError) throw createError
+        if (!person) return NextResponse.json({ error: "Choose an existing person or refresh the queue" }, { status: 409 })
+        personId = person
+      }
+
+      const { data: person, error: personError } = await supabase.from("crm_records")
+        .select("id, crm_object_types!inner(api_name)").eq("business_id", user.business.id).eq("id", personId)
+        .eq("lifecycle_status", "active").eq("crm_object_types.api_name", "people").maybeSingle()
+      if (personError) throw personError
+      if (!person) return NextResponse.json({ error: "Person not found" }, { status: 404 })
+      await linkRelationshipForUser(user, {
+        explicitRecordId: person.id, sourceType: "selected_email", sourceId: email.id, subject: email.subject,
+      })
+      return NextResponse.json({ success: true })
+    }
+    if (createPerson === true) return NextResponse.json({ error: "Follow-up is disabled" }, { status: 403 })
 
     // Verify relationship belongs to user's business
     const { data: relationship } = await supabase

@@ -13,7 +13,7 @@ interface EmailViewProps {
 function EmailView({ isOpen, onClose, emailId, onReply, onForward }: EmailViewProps) {
   if (!isOpen) return null
 
-  const safeHTML = DOMPurify.sanitize(emailId?.html || emailId?.content || "")
+  const safeHTML = DOMPurify.sanitize(emailId?.html || "", { FORBID_TAGS: ["img", "style", "video", "audio", "source"] })
 
   const handleReply = () => {
     if (onReply) {
@@ -54,13 +54,12 @@ function EmailView({ isOpen, onClose, emailId, onReply, onForward }: EmailViewPr
         </div>
 
         {/* Render full HTML body safely */}
-        <div
-          className="border rounded-lg p-4 bg-white text-black prose max-w-none flex-1 overflow-y-auto mb-4"
-          dangerouslySetInnerHTML={{ __html: safeHTML }}
-        />
+        <div className="border rounded-lg p-4 bg-white text-black prose max-w-none flex-1 overflow-y-auto mb-4">
+          {safeHTML ? <div dangerouslySetInnerHTML={{ __html: safeHTML }} /> : <div className="whitespace-pre-wrap">{emailId?.content}</div>}
+        </div>
 
         {/* Reply and Forward buttons */}
-        <div className="flex gap-3 justify-end pt-4 border-t">
+        {!emailId.savedSource && <div className="flex gap-3 justify-end pt-4 border-t">
           <button
             onClick={handleReply}
             className="bg-blue-600 text-white font-medium py-2 px-4 rounded-lg hover:bg-blue-700 transition-colors"
@@ -73,7 +72,7 @@ function EmailView({ isOpen, onClose, emailId, onReply, onForward }: EmailViewPr
           >
             Forward
           </button>
-        </div>
+        </div>}
       </div>
     </div>
   )

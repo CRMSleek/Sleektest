@@ -270,7 +270,7 @@ export default function SurveyBuilder({ initialSurvey }: SurveyBuilderProps) {
                     <span className="text-sm font-medium text-blue-800">Satisfaction Rating Preview</span>
                   </div>
                   <p className="text-sm text-blue-700">
-                    Customers will see: "{question.satisfactionPrompt || "How satisfied are you?"}"
+                    Customers will see: &quot;{question.satisfactionPrompt || "How satisfied are you?"}&quot;
                   </p>
                   <p className="text-sm text-blue-600 mt-1">
                     Rating options: Very Dissatisfied, Dissatisfied, Neutral, Satisfied, Very Satisfied

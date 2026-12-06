@@ -1,5 +1,7 @@
 import "server-only"
 
+import { createHash } from "node:crypto"
+
 import { ImapFlow } from "imapflow"
 import nodemailer from "nodemailer"
 import { getEffectiveEmailCredentials } from "@/lib/email-settings"
@@ -125,9 +127,9 @@ export async function sendEmailWithProvider(request: NextRequest | Request, inpu
       attachments: input.attachments?.length ? input.attachments : undefined,
     }
 
-    if (input.replyToMessageId) {
-      mailOptions.inReplyTo = `<${input.replyToMessageId}@sleekcrm>`
-      mailOptions.references = `<${input.replyToMessageId}@sleekcrm>`
+    if (input.replyToMessageId && /^<[^<>\s]+@[^<>\s]+>$/.test(input.replyToMessageId)) {
+      mailOptions.inReplyTo = input.replyToMessageId
+      mailOptions.references = input.replyToMessageId
     }
 
     await transporter.sendMail(mailOptions)
@@ -146,5 +148,8 @@ export async function sendEmailWithProvider(request: NextRequest | Request, inpu
 export async function createInboxClient(request: NextRequest) {
   const credentials = await getEffectiveEmailCredentials(request)
   if (!credentials) return { client: null, error: "Email not configured" }
-  return { client: new ImapFlow(imapConfigFromCredentials(credentials)!), error: null }
+  const config = imapConfigFromCredentials(credentials)!
+  const accountKey = [config.host, config.port, credentials.email]
+  const mailboxKey = createHash("sha256").update(JSON.stringify(accountKey)).digest("hex")
+  return { client: new ImapFlow({ ...config, logger: false }), accountKey, mailboxKey }
 }

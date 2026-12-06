@@ -8,7 +8,14 @@ export default defineConfig({
     trace: "retain-on-failure",
   },
   webServer: {
-    command: "npm run dev",
+    command: process.env.PLAYWRIGHT_PRODUCTION_BUILD === "1" ? "npm start" : "npm run dev",
+    env: {
+      AUTH_URL: "http://127.0.0.1:3000",
+      AUTH_SECRET: process.env.AUTH_SECRET || "synthetic-release-check-secret-32-bytes",
+      NEXT_PUBLIC_SUPABASE_URL: "http://127.0.0.1:1",
+      NEXT_PUBLIC_SUPABASE_ANON_KEY: "synthetic-anon",
+      SUPABASE_SERVICE_ROLE_KEY: "synthetic-service",
+    },
     url: "http://127.0.0.1:3000",
     reuseExistingServer: true,
     timeout: 120_000,

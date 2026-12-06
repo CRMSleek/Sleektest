@@ -40,7 +40,7 @@ export default function PrivacyPolicyPage({
 
             <h1 className="text-3xl font-bold mb-6 text-gray-900 dark:text-gray-100">Privacy Policy</h1>
             <p className="mb-4 text-gray-700 dark:text-gray-300">
-              SleekCRM ("we", "our", or "us") values your privacy. This Privacy Policy explains how we collect,
+              SleekCRM (&quot;we&quot;, &quot;our&quot;, or &quot;us&quot;) values your privacy. This Privacy Policy explains how we collect,
               use, and protect your information when you use our services.
             </p>
 
